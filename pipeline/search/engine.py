@@ -1,5 +1,6 @@
 import asyncio
 import re
+import json
 from urllib.parse import urlparse, quote_plus
 from ..utils.http import fetch_text, check_robots_txt
 from ..utils.logger import get_logger
@@ -11,6 +12,7 @@ SKIP_DOMAINS = {
     "twitter.com", "x.com", "facebook.com", "instagram.com", "tiktok.com",
     "reddit.com", "linkedin.com", "snapchat.com", "whatsapp.com",
     "play.google.com", "apps.apple.com", "ebay.com", "walmart.com",
+    "news.google.com",
 }
 
 PREFERRED_TLDS = {".com", ".org", ".net", ".io", ".co", ".gov", ".edu"}
@@ -19,11 +21,16 @@ PREFERRED_TLDS = {".com", ".org", ".net", ".io", ".co", ".gov", ".edu"}
 async def search_urls(topic: str, max_results: int = 10) -> list[str]:
     logger.info("Searching URLs for topic", topic=topic)
 
-    urls = await _duckduckgo_search(topic, max_results * 2)
+    # Primary: ddgs library
+    urls = await _ddgs_search(topic, max_results * 2)
 
     if not urls:
-        logger.warning("DuckDuckGo returned no results, trying fallback", topic=topic)
-        urls = await _searxng_search(topic, max_results * 2)
+        logger.warning("ddgs returned no results, trying Google News RSS", topic=topic)
+        urls = await _google_news_rss(topic, max_results * 2)
+
+    if not urls:
+        logger.warning("All search backends failed", topic=topic)
+        return []
 
     filtered = _filter_urls(urls)
     robots_checked = await _check_robots(filtered, max_results)
@@ -32,45 +39,82 @@ async def search_urls(topic: str, max_results: int = 10) -> list[str]:
     return robots_checked[:max_results]
 
 
-async def _duckduckgo_search(query: str, limit: int) -> list[str]:
+async def _ddgs_search(query: str, limit: int) -> list[str]:
+    """Use the ddgs library (DuckDuckGo) — runs sync code in a thread executor."""
     try:
-        encoded = quote_plus(query)
-        search_url = f"https://html.duckduckgo.com/html/?q={encoded}&kl=us-en"
-        html = await fetch_text(search_url, headers={"Accept": "text/html"})
+        loop = asyncio.get_event_loop()
 
-        urls = re.findall(r'href="(https?://[^"]+)"', html)
-        clean_urls = []
-        for url in urls:
-            if "duckduckgo.com" not in url and url.startswith("http"):
-                url = _clean_redirect_url(url)
-                if url:
-                    clean_urls.append(url)
+        def _sync_search():
+            from ddgs import DDGS
+            with DDGS() as d:
+                results = list(d.text(query, max_results=limit))
+            return [r["href"] for r in results if r.get("href")]
 
-        return list(dict.fromkeys(clean_urls))[:limit]
+        urls = await loop.run_in_executor(None, _sync_search)
+        logger.info("ddgs search complete", query=query, count=len(urls))
+        return urls
     except Exception as e:
-        logger.warning("DuckDuckGo search error", error=str(e))
+        logger.warning("ddgs search error", error=str(e))
         return []
 
 
-async def _searxng_search(query: str, limit: int) -> list[str]:
+async def _google_news_rss(query: str, limit: int) -> list[str]:
+    """
+    Fetch Google News RSS and follow the redirect on each article link
+    to resolve the real article URL.
+    """
     try:
         encoded = quote_plus(query)
-        searxng_url = f"https://searx.be/search?q={encoded}&format=html&language=en"
-        html = await fetch_text(searxng_url, headers={"Accept": "text/html"})
-        urls = re.findall(r'href="(https?://[^"]+)"', html)
-        clean_urls = [u for u in urls if "searx" not in u and u.startswith("http")]
-        return list(dict.fromkeys(clean_urls))[:limit]
+        rss_url = f"https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en"
+        rss = await fetch_text(rss_url)
+
+        items = re.findall(r"<item>(.*?)</item>", rss, re.DOTALL)
+        redirect_urls: list[str] = []
+        for item in items[:limit * 2]:
+            m = re.search(r"<link>(https?://[^<]+)</link>", item)
+            if m:
+                redirect_urls.append(m.group(1))
+
+        if not redirect_urls:
+            return []
+
+        # Resolve redirects concurrently (with a cap to avoid flooding)
+        resolved = await _resolve_redirects(redirect_urls[:limit * 2])
+        logger.info("Google News RSS resolved", count=len(resolved))
+        return resolved[:limit]
     except Exception as e:
-        logger.warning("SearXNG search error", error=str(e))
+        logger.warning("Google News RSS error", error=str(e))
         return []
 
 
-def _clean_redirect_url(url: str) -> str:
-    uddg_match = re.search(r"uddg=(https?[^&]+)", url)
-    if uddg_match:
-        from urllib.parse import unquote
-        return unquote(uddg_match.group(1))
-    return url if url.startswith("http") else ""
+async def _resolve_redirects(urls: list[str], timeout: int = 10) -> list[str]:
+    """Follow redirects to get final article URLs."""
+    import aiohttp
+
+    async def _follow(session: aiohttp.ClientSession, url: str) -> str:
+        try:
+            async with session.get(
+                url,
+                allow_redirects=True,
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as resp:
+                return str(resp.url)
+        except Exception:
+            return ""
+
+    connector = aiohttp.TCPConnector(limit=10, ssl=False)
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        )
+    }
+    async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
+        tasks = [_follow(session, u) for u in urls]
+        results = await asyncio.gather(*tasks)
+
+    return [r for r in results if r and r.startswith("http") and "google.com" not in r]
 
 
 def _filter_urls(urls: list[str]) -> list[str]:
@@ -87,10 +131,6 @@ def _filter_urls(urls: list[str]) -> list[str]:
 
             if seen_domains.get(domain, 0) >= 2:
                 continue
-
-            tld = "." + domain.split(".")[-1] if "." in domain else ""
-            if not any(url.endswith(ext) or tld in PREFERRED_TLDS for ext in ["", "/"]):
-                pass
 
             if len(url) > 500:
                 continue

@@ -36,6 +36,23 @@ async def close_session() -> None:
     global _session
     if _session and not _session.closed:
         await _session.close()
+        await asyncio.sleep(0.25)
+        _session = None
+
+
+def close_session_sync() -> None:
+    """Call from atexit or CLI teardown to suppress 'Unclosed client session' warnings."""
+    global _session
+    import asyncio as _asyncio
+    if _session and not _session.closed:
+        try:
+            loop = _asyncio.get_event_loop()
+            if loop.is_running():
+                loop.create_task(_session.close())
+            else:
+                loop.run_until_complete(_session.close())
+        except Exception:
+            pass
         _session = None
 
 
@@ -87,12 +104,24 @@ async def fetch_bytes(
 
 
 async def check_robots_txt(url: str) -> bool:
+    """
+    Quick robots.txt check — 5 s timeout, no retries.
+    Returns True (allowed) on any network error so the pipeline keeps moving.
+    """
     from urllib.parse import urlparse, urljoin
     from urllib.robotparser import RobotFileParser
     try:
         parsed = urlparse(url)
         robots_url = urljoin(f"{parsed.scheme}://{parsed.netloc}", "/robots.txt")
-        text = await fetch_text(robots_url, timeout=10)
+        session = await get_session()
+        async with session.get(
+            robots_url,
+            timeout=aiohttp.ClientTimeout(total=5),
+            allow_redirects=True,
+        ) as resp:
+            if resp.status >= 400:
+                return True
+            text = await resp.text(errors="replace")
         rp = RobotFileParser()
         rp.parse(text.splitlines())
         return rp.can_fetch("*", url)
