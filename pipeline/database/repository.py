@@ -18,7 +18,11 @@ _session_factory = None
 
 def init_db(database_url: str) -> None:
     global _engine, _session_factory
-    _engine = create_async_engine(database_url, echo=False)
+    kwargs: dict = {"echo": False}
+    if database_url.startswith("sqlite"):
+        from sqlalchemy.pool import NullPool
+        kwargs["poolclass"] = NullPool
+    _engine = create_async_engine(database_url, **kwargs)
     _session_factory = async_sessionmaker(_engine, expire_on_commit=False)
 
 
