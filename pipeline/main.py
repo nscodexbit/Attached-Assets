@@ -483,6 +483,133 @@ def preview_article(
         console.print("[dim]Preview closed.[/dim]")
 
 
+@preview_app.command("dashboard")
+def preview_dashboard(
+    port: int = typer.Option(7777, "--port", help="Local port for the dashboard"),
+    no_browser: bool = typer.Option(False, "--no-browser", is_flag=True),
+    ready_only: bool = typer.Option(False, "--ready", is_flag=True, help="Show only quality+SEO passed articles"),
+):
+    """
+    Open a multi-article dashboard in the browser.
+    Shows all refined articles with scores, filterable by quality.
+    Click any card to open its full article preview.
+    """
+    config, db_repo = _init()
+    from pipeline.preview.server import build_preview_html
+    from pipeline.preview.dashboard import start_dashboard
+    from sqlalchemy import select
+    from pipeline.database.models import (
+        ExtractedArticle, RefinedArticle, QualityScore, SeoScore, Url, CrawlJob
+    )
+
+    async def _load():
+        articles = []
+        article_html: dict[int, str] = {}
+
+        async with db_repo.get_session() as session:
+            refined_list = (await session.execute(
+                select(RefinedArticle).order_by(RefinedArticle.id.desc())
+            )).scalars().all()
+
+            for ref in refined_list:
+                aid = ref.article_id
+                art = (await session.execute(
+                    select(ExtractedArticle).where(ExtractedArticle.id == aid)
+                )).scalar_one_or_none()
+                q = (await session.execute(
+                    select(QualityScore).where(QualityScore.article_id == aid)
+                    .order_by(QualityScore.id.desc()).limit(1)
+                )).scalar_one_or_none()
+                s = (await session.execute(
+                    select(SeoScore).where(SeoScore.article_id == aid)
+                    .order_by(SeoScore.id.desc()).limit(1)
+                )).scalar_one_or_none()
+
+                if not art or not ref:
+                    continue
+
+                q_score = q.global_score if q else 0
+                s_score = s.global_score if s else 0
+                q_passed = q.passed if q else False
+                s_passed = s.passed if s else False
+
+                if ready_only and not (q_passed and s_passed):
+                    continue
+
+                source_url = ""
+                if art.crawl_id:
+                    cj = (await session.execute(
+                        select(CrawlJob).where(CrawlJob.id == art.crawl_id)
+                    )).scalar_one_or_none()
+                    if cj and cj.url_id:
+                        u = (await session.execute(
+                            select(Url).where(Url.id == cj.url_id)
+                        )).scalar_one_or_none()
+                        if u:
+                            source_url = u.url
+
+                articles.append({
+                    "article_id": aid,
+                    "title": ref.title or art.title or "Untitled",
+                    "slug": ref.slug or "",
+                    "quality": q_score,
+                    "quality_passed": q_passed,
+                    "seo": s_score,
+                    "seo_passed": s_passed,
+                    "word_count": art.word_count or 0,
+                    "topic": "",
+                    "url": source_url,
+                })
+
+                article_html[aid] = build_preview_html(
+                    {
+                        "id": art.id, "title": art.title, "author": art.author,
+                        "published_date": art.published_date,
+                        "body_html": art.body_html, "word_count": art.word_count,
+                        "source_url": source_url,
+                    },
+                    {
+                        "title": ref.title, "body_html": ref.body_html,
+                        "meta_description": ref.meta_description,
+                        "slug": ref.slug, "labels": ref.labels,
+                    },
+                    {
+                        "global_score": q_score,
+                        "readability": q.readability if q else 0,
+                        "structure": q.structure if q else 0,
+                        "semantic_rich": q.semantic_rich if q else 0,
+                        "spam_score": q.spam_score if q else 0,
+                        "word_count_ok": q.word_count_ok if q else False,
+                        "passed": q_passed,
+                    },
+                    {
+                        "global_score": s_score,
+                        "title_score": s.title_score if s else 0,
+                        "keyword_density": s.keyword_density if s else 0,
+                        "heading_score": s.heading_score if s else 0,
+                        "readability": s.readability if s else 0,
+                        "slug_score": s.slug_score if s else 0,
+                        "passed": s_passed,
+                    },
+                )
+
+        return articles, article_html
+
+    articles, article_html = asyncio.run(_load())
+
+    if not articles:
+        console.print("[yellow]No articles found. Run [cyan]batch[/cyan] first to generate articles.[/yellow]")
+        raise typer.Exit(0)
+
+    console.print(f"\n[bold cyan]Dashboard: {len(articles)} articles at http://localhost:{port}/[/bold cyan]")
+    console.print("[dim]Click any card to open the full article preview. Ctrl+C to stop.[/dim]\n")
+
+    if not no_browser:
+        start_dashboard(articles, article_html, port=port)
+    else:
+        console.print("[dim](--no-browser: dashboard not opened)[/dim]")
+
+
 @preview_app.command("list")
 def preview_list(
     limit: int = typer.Option(20, "--limit", help="Number of articles to show"),
@@ -573,6 +700,125 @@ def cache_clean(older_than_days: int = typer.Option(30, "--older-than-days")):
                 os.remove(fpath)
                 removed += 1
     console.print(f"[green]Removed {removed} files older than {older_than_days} days.[/green]")
+
+
+# ─── Batch + Dashboard ───────────────────────────────────────────────────────
+
+@app.command("batch")
+def batch_run(
+    target: int = typer.Option(10, "--target", help="Number of articles to produce"),
+    port: int = typer.Option(7777, "--port", help="Dashboard port"),
+    no_browser: bool = typer.Option(False, "--no-browser", is_flag=True),
+):
+    """
+    Fast batch pipeline: trends → search → HTTP fetch → extract → score → refine.
+    Opens a multi-article dashboard when done.
+    """
+    from pipeline.config import get_config
+    from pipeline.utils.logger import setup_logging
+    from pipeline.database import repository as db_repo_mod
+    from pipeline.database.migrations import run_migrations
+
+    config = get_config()
+    setup_logging(config.logs_dir)
+    db_repo_mod.init_db(config.pipeline_db_url)
+
+    from pipeline.batch_fast import run_fast_batch
+    articles = asyncio.run(run_fast_batch(target=target))
+
+    if not articles:
+        console.print("[red]No articles were produced.[/red]")
+        raise typer.Exit(1)
+
+    # Build per-article preview HTML
+    from pipeline.preview.server import build_preview_html
+    from pipeline.database import repository as db
+    from sqlalchemy import select
+    from pipeline.database.models import (
+        ExtractedArticle, RefinedArticle, QualityScore, SeoScore
+    )
+
+    article_html: dict[int, str] = {}
+
+    async def _build_html():
+        for a in articles:
+            aid = a["article_id"]
+            async with db.get_session() as session:
+                art = (await session.execute(
+                    select(ExtractedArticle).where(ExtractedArticle.id == aid)
+                )).scalar_one_or_none()
+                ref = (await session.execute(
+                    select(RefinedArticle).where(RefinedArticle.article_id == aid)
+                )).scalar_one_or_none()
+                q = (await session.execute(
+                    select(QualityScore).where(QualityScore.article_id == aid)
+                    .order_by(QualityScore.id.desc()).limit(1)
+                )).scalar_one_or_none()
+                s = (await session.execute(
+                    select(SeoScore).where(SeoScore.article_id == aid)
+                    .order_by(SeoScore.id.desc()).limit(1)
+                )).scalar_one_or_none()
+
+            if not art or not ref:
+                continue
+
+            article_data = {
+                "id": art.id, "title": art.title, "author": art.author,
+                "published_date": art.published_date, "body_html": art.body_html,
+                "word_count": art.word_count, "source_url": a.get("url", ""),
+            }
+            refined_data = {
+                "title": ref.title, "body_html": ref.body_html,
+                "meta_description": ref.meta_description,
+                "slug": ref.slug, "labels": ref.labels,
+            }
+            quality_data = {
+                "global_score": q.global_score if q else 0,
+                "readability": q.readability if q else 0,
+                "structure": q.structure if q else 0,
+                "semantic_rich": q.semantic_rich if q else 0,
+                "spam_score": q.spam_score if q else 0,
+                "word_count_ok": q.word_count_ok if q else False,
+                "passed": q.passed if q else False,
+            }
+            seo_data = {
+                "global_score": s.global_score if s else 0,
+                "title_score": s.title_score if s else 0,
+                "keyword_density": s.keyword_density if s else 0,
+                "heading_score": s.heading_score if s else 0,
+                "readability": s.readability if s else 0,
+                "slug_score": s.slug_score if s else 0,
+                "passed": s.passed if s else False,
+            }
+            article_html[aid] = build_preview_html(article_data, refined_data, quality_data, seo_data)
+
+    asyncio.run(_build_html())
+
+    # Print summary table
+    table = Table(title=f"Batch Results — {len(articles)} articles", show_lines=True)
+    table.add_column("ID", width=5, style="dim")
+    table.add_column("Q", width=6, justify="right")
+    table.add_column("SEO", width=6, justify="right")
+    table.add_column("Words", width=7, justify="right")
+    table.add_column("Topic", width=28)
+    table.add_column("Title")
+    for a in articles:
+        qc = "green" if a["quality_passed"] else "yellow"
+        sc = "green" if a["seo_passed"] else "yellow"
+        table.add_row(
+            str(a["article_id"]),
+            f"[{qc}]{a['quality']:.0f}[/{qc}]",
+            f"[{sc}]{a['seo']:.0f}[/{sc}]",
+            str(a["word_count"]),
+            a["topic"][:28],
+            a["title"][:50],
+        )
+    console.print(table)
+
+    if not no_browser:
+        console.print(f"\n[cyan]Opening dashboard at http://localhost:{port}/[/cyan]")
+        from pipeline.preview.dashboard import start_dashboard
+        start_dashboard(articles, article_html, port=port)
 
 
 if __name__ == "__main__":
