@@ -218,12 +218,10 @@ class _DashHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/" or path == "/dashboard":
-            self._send_html(
-                _DASHBOARD_HTML.replace(
-                    "{articles_json}",
-                    __import__("json").dumps(self.__class__.articles)
-                )
+            html = _DASHBOARD_HTML.format(
+                articles_json=json.dumps(self.__class__.articles)
             )
+            self._send_html(html)
         elif path.startswith("/article/"):
             try:
                 art_id = int(path.split("/")[-1])
